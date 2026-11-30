@@ -1,208 +1,63 @@
 package main
 
 import (
-	"bufio"
-	"fmt"
+	"log"
+	"net/http"
 	"os"
-	"strings"
 
-	"laba9/models"
+	"laba9/handlers"
+	"laba9/storage"
 )
 
-const tokenFile = ".lab9-token"
-
 func main() {
-	baseURL := os.Getenv("API_URL")
-	if baseURL == "" {
-		baseURL = "http://localhost:8080"
+	store, err := buildStorage()
+	if err != nil {
+		log.Fatalf("storage init: %v", err)
 	}
-	c := NewClient(baseURL)
 
-	if data, err := os.ReadFile(tokenFile); err == nil {
-		t := strings.TrimSpace(string(data))
-		if t != "" {
-			c.SetToken(t)
-			fmt.Println("загружен сохранённый токен")
+	tokens := storage.NewTokenStore()
+	userH := handlers.NewUserHandler(store)
+	authH := handlers.NewAuthHandler(store, tokens)
+
+	mux := http.NewServeMux()
+
+	// Публичные:
+	mux.HandleFunc("POST /auth/register", handlers.Wrap(authH.Register))
+	mux.HandleFunc("POST /auth/login", handlers.Wrap(authH.Login))
+	mux.HandleFunc("POST /auth/logout", handlers.Wrap(authH.Logout))
+
+	// Защищённые:
+	mux.HandleFunc("GET /users", handlers.Wrap(handlers.RequireAuth(tokens, userH.List)))
+	mux.HandleFunc("GET /users/{id}", handlers.Wrap(handlers.RequireAuth(tokens, userH.Get)))
+	mux.HandleFunc("POST /users", handlers.Wrap(handlers.RequireAuth(tokens, userH.Create)))
+	mux.HandleFunc("PUT /users/{id}", handlers.Wrap(handlers.RequireAuth(tokens, userH.Update)))
+	mux.HandleFunc("DELETE /users/{id}", handlers.Wrap(handlers.RequireAuth(tokens, userH.Delete)))
+
+	addr := ":8080"
+	log.Printf("server listening on %s", addr)
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func buildStorage() (storage.UserStorage, error) {
+	switch os.Getenv("STORAGE") {
+	case "postgres":
+		dsn := os.Getenv("DATABASE_URL")
+		if dsn == "" {
+			dsn = "postgres://lab:lab@localhost:5434/lab8?sslmode=disable"
 		}
-	}
-
-	in := bufio.NewReader(os.Stdin)
-	for {
-		printMenu(c)
-		choice := readLine(in, "> ")
-		fmt.Println()
-
-		switch choice {
-		case "1":
-			doList(c, in)
-		case "2":
-			doGet(c, in)
-		case "3":
-			doCreate(c, in)
-		case "4":
-			doUpdate(c, in)
-		case "5":
-			doDelete(c, in)
-		case "6":
-			doLogin(c, in)
-		case "7":
-			doRegister(c, in)
-		case "8":
-			doLogout(c)
-		case "0":
-			fmt.Println("До встречи!")
-			return
-		default:
-			fmt.Println("Неизвестная команда")
+		pg, err := storage.NewPostgresStorage(dsn)
+		if err != nil {
+			return nil, err
 		}
-	}
-}
-
-func printMenu(c *Client) {
-	state := "не авторизован"
-	if c.Token() != "" {
-		state = "авторизован"
-	}
-	fmt.Printf("\n═══ Лабораторная 9 — клиент (%s) ═══\n", state)
-	fmt.Println("  1. Список пользователей")
-	fmt.Println("  2. Пользователь по ID")
-	fmt.Println("  3. Создать пользователя")
-	fmt.Println("  4. Обновить пользователя")
-	fmt.Println("  5. Удалить пользователя")
-	fmt.Println("  6. Войти")
-	fmt.Println("  7. Зарегистрироваться")
-	fmt.Println("  8. Выйти")
-	fmt.Println("  0. Выход из программы")
-}
-
-func doList(c *Client, in *bufio.Reader) {
-	opts := ListOptions{}
-	if s := readLine(in, "фильтр по имени (Enter — пропустить): "); s != "" {
-		opts.Name = s
-	}
-	if s := readLine(in, "мин. возраст (Enter — пропустить): "); s != "" {
-		opts.MinAge = atoiSafe(s)
-	}
-	if s := readLine(in, "макс. возраст (Enter — пропустить): "); s != "" {
-		opts.MaxAge = atoiSafe(s)
-	}
-	if s := readLine(in, "limit (Enter — 20): "); s != "" {
-		opts.Limit = atoiSafe(s)
-	}
-	if s := readLine(in, "offset (Enter — 0): "); s != "" {
-		opts.Offset = atoiSafe(s)
-	}
-
-	users, err := c.ListUsers(opts)
-	if err != nil {
-		reportError(err)
-		return
-	}
-	printUsers(users)
-}
-
-func doGet(c *Client, in *bufio.Reader) {
-	id := readInt(in, "ID: ")
-	u, err := c.GetUser(id)
-	if err != nil {
-		reportError(err)
-		return
-	}
-	printUser(u)
-}
-
-func doCreate(c *Client, in *bufio.Reader) {
-	u := models.User{
-		Name:  readLine(in, "Имя: "),
-		Email: readLine(in, "Email: "),
-		Age:   readInt(in, "Возраст: "),
-	}
-	created, err := c.CreateUser(u)
-	if err != nil {
-		reportError(err)
-		return
-	}
-	fmt.Println("✅ Создан:")
-	printUser(created)
-}
-
-func doUpdate(c *Client, in *bufio.Reader) {
-	id := readInt(in, "ID: ")
-	u := models.User{
-		Name:  readLine(in, "Новое имя: "),
-		Email: readLine(in, "Новый email: "),
-		Age:   readInt(in, "Новый возраст: "),
-	}
-	updated, err := c.UpdateUser(id, u)
-	if err != nil {
-		reportError(err)
-		return
-	}
-	fmt.Println("Обновлён:")
-	printUser(updated)
-}
-
-func doDelete(c *Client, in *bufio.Reader) {
-	id := readInt(in, "ID: ")
-	if err := c.DeleteUser(id); err != nil {
-		reportError(err)
-		return
-	}
-	fmt.Println("Удалён")
-}
-
-func doLogin(c *Client, in *bufio.Reader) {
-	email := readLine(in, "Email: ")
-	password := readLine(in, "Пароль: ")
-
-	resp, err := c.Login(email, password)
-	if err != nil {
-		reportError(err)
-		return
-	}
-	c.SetToken(resp.Token)
-	_ = os.WriteFile(tokenFile, []byte(resp.Token), 0o600)
-
-	fmt.Println("Вошли как:")
-	printUser(resp.User)
-}
-
-func doRegister(c *Client, in *bufio.Reader) {
-	req := models.RegisterRequest{
-		Name:     readLine(in, "Имя: "),
-		Email:    readLine(in, "Email: "),
-		Age:      readInt(in, "Возраст: "),
-		Password: readLine(in, "Пароль (мин. 6): "),
-	}
-	resp, err := c.Register(req)
-	if err != nil {
-		reportError(err)
-		return
-	}
-	c.SetToken(resp.Token)
-	_ = os.WriteFile(tokenFile, []byte(resp.Token), 0o600)
-
-	fmt.Println("Зарегистрирован и вошёл:")
-	printUser(resp.User)
-}
-
-func doLogout(c *Client) {
-	if err := c.Logout(); err != nil {
-		reportError(err)
-		return
-	}
-	c.SetToken("")
-	_ = os.Remove(tokenFile)
-	fmt.Println("Вышли из сессии")
-}
-
-func atoiSafe(s string) int {
-	var n int
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return 0
+		if err := pg.Migrate(); err != nil {
+			return nil, err
 		}
-		n = n*10 + int(r-'0')
+		log.Println("storage: postgres")
+		return pg, nil
+	default:
+		log.Println("storage: memory")
+		return storage.NewMemoryStorage(), nil
 	}
-	return n
 }
